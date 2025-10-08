@@ -1,4 +1,4 @@
-module github.com/runreveal/chdump
+module github.com/workweave/chdump
 
 go 1.22.1
 
