@@ -3,66 +3,72 @@ package main
 import (
 	"database/sql"
 	"fmt"
+	"io"
 	"log"
 	"os"
+	"strings"
 
 	_ "github.com/ClickHouse/clickhouse-go/v2"
 )
 
 func main() {
-	// Replace these with your actual database credentials and connection details
-	const (
-		address  = "tcp://localhost:9000"
-		username = "default"
-		password = ""
-		database = "default"
-	)
-
-	clickhouseDSN := os.Args[1]
-
-	// Establish a connection to the database
-	// connStr := fmt.Sprintf("%s/%s?username=%s&password=%s", address, database, username, password)
-	db, err := sql.Open("clickhouse", clickhouseDSN)
-	if err != nil {
-		log.Fatalf("Failed to open database: %v", err)
+	if err := run(os.Args[1:], os.Stdout); err != nil {
+		log.Fatal(err)
 	}
-	// Ping the database to ensure connection is established
-	if err := db.Ping(); err != nil {
-		log.Fatalf("Failed to connect: %v", err)
+}
+
+func run(args []string, out io.Writer) error {
+	if len(args) != 1 || args[0] == "" {
+		return fmt.Errorf("usage: chdump <clickhouse DSN>")
+	}
+	db, err := sql.Open("clickhouse", args[0])
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
 	}
 	defer db.Close()
+	if err := db.Ping(); err != nil {
+		return fmt.Errorf("connect to database: %w", err)
+	}
 
-	// Query to retrieve table names in the specified database
-	tableNamesQuery := "SHOW TABLES"
-	rows, err := db.Query(tableNamesQuery)
+	tables, err := listTables(db)
 	if err != nil {
-		log.Fatalf("Failed to execute query: %v", err)
+		return err
+	}
+	for _, table := range tables {
+		var ddl string
+		query := "SHOW CREATE TABLE " + quoteIdentifier(table)
+		if err := db.QueryRow(query).Scan(&ddl); err != nil {
+			return fmt.Errorf("read DDL for table %q: %w", table, err)
+		}
+		if _, err := fmt.Fprintf(out, "%s\n;\n----------------------------------------\n", ddl); err != nil {
+			return fmt.Errorf("write DDL: %w", err)
+		}
+	}
+	return nil
+}
+
+func listTables(db *sql.DB) ([]string, error) {
+	rows, err := db.Query("SHOW TABLES")
+	if err != nil {
+		return nil, fmt.Errorf("list tables: %w", err)
 	}
 	defer rows.Close()
 
-	var tableName string
+	var tables []string
 	for rows.Next() {
-		if err := rows.Scan(&tableName); err != nil {
-			log.Fatalf("Failed to scan row: %v", err)
+		var table string
+		if err := rows.Scan(&table); err != nil {
+			return nil, fmt.Errorf("read table name: %w", err)
 		}
-		// Query to retrieve the DDL of each table
-		showCreateTableQuery := fmt.Sprintf("SHOW CREATE TABLE `%s`", tableName)
-		tableDDL, err := db.Query(showCreateTableQuery)
-		if err != nil {
-			log.Fatalf("Failed to get DDL for table %s: %v", tableName, err)
-		}
-		defer tableDDL.Close()
-
-		if tableDDL.Next() {
-			var ddl string
-			if err := tableDDL.Scan(&ddl); err != nil {
-				log.Fatalf("Failed to scan DDL of table %s: %v", tableName, err)
-			}
-			fmt.Printf("%s\n;\n----------------------------------------\n", ddl)
-		}
+		tables = append(tables, table)
 	}
-
 	if err := rows.Err(); err != nil {
-		log.Fatalf("Error during row iteration: %v", err)
+		return nil, fmt.Errorf("iterate tables: %w", err)
 	}
+	return tables, nil
+}
+
+func quoteIdentifier(name string) string {
+	escaped := strings.NewReplacer("\\", "\\\\", "`", "\\`").Replace(name)
+	return "`" + escaped + "`"
 }
